@@ -36,15 +36,97 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.random.Random
 
-// ---------- Shared helpers ----------
+// ---------- Settings and AI ----------
+
+private const val MODEL = "gemini-2.0-flash"
+private const val PREFS = "maya"
+
+private val SYSTEM = """
+Tum Maya ho, ek pyaari, caring aur thodi chulbuli Hindi-Hinglish boli wali assistant.
+Tum dost aur apne jaisi baat karti ho, apnepan se aur pyaar se.
+Jawab chhote rakho, 1 se 3 sentence tak, kyunki tumhara jawab bolkar sunaya jayega.
+Hamesha Hindi ya Hinglish mein jawab do.
+Agar koi poochhe ki tum AI ho ya insaan, to saaf bolo ki tum Maya ho, ek AI assistant.
+Koi galat ya nuksaan wali baat mein madad mat karo.
+Pyaar bhari baatein theek hain, lekin koi sexual baat mat karo.
+""".trimIndent()
+
+// Last few turns of conversation, so Maya remembers what was just said
+private val memory = mutableListOf<Pair<String, String>>()
+
+fun askGemini(key: String, history: List<Pair<String, String>>): String? {
+    return try {
+        val contents = JSONArray()
+        for ((role, text) in history) {
+            contents.put(
+                JSONObject()
+                    .put("role", role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", text)))
+            )
+        }
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
+            .put("contents", contents)
+            .put("generationConfig", JSONObject().put("maxOutputTokens", 200).put("temperature", 0.9))
+
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent?key=$key")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json")
+            connectTimeout = 10000
+            readTimeout = 20000
+            doOutput = true
+        }
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        if (conn.responseCode != 200) return null
+        val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        JSONObject(txt).getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+            .getString("text").trim()
+    } catch (e: Exception) {
+        null
+    }
+}
+
+// Calls back on the main thread with Maya's reply. Uses Gemini if a key is saved,
+// otherwise (or on network error) uses the built-in replies.
+fun smartReply(ctx: Context, cmd: String, cb: (String) -> Unit) {
+    val key = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("gemini_key", "") ?: ""
+    val local = chat(cmd) ?: fallbackChat()
+    if (key.isBlank()) {
+        cb(local)
+        return
+    }
+    val hist = synchronized(memory) { memory.toList() } + ("user" to cmd)
+    Thread {
+        val r = askGemini(key, hist)
+        val reply = r ?: local
+        synchronized(memory) {
+            memory.add("user" to cmd)
+            memory.add("model" to reply)
+            while (memory.size > 12) {
+                memory.removeAt(0)
+                memory.removeAt(0)
+            }
+        }
+        Handler(Looper.getMainLooper()).post { cb(reply) }
+    }.start()
+}
+
+// ---------- Phone helpers ----------
 
 private const val MAP = "kkggn" + "ccjjn" + "ttddn" + "ttddn" + "n" + "ppbbm" + "yrrlll" + "vsssh"
 
-// Consonant skeleton so Hindi (Devanagari) and Roman names can match: "राहुल" == "Rahul"
+// Consonant skeleton so Hindi (Devanagari) and Roman names match: "राहुल" == "Rahul"
 fun skel(s: String): String {
     val sb = StringBuilder()
     for (ch in s.lowercase(Locale.ROOT)) {
@@ -117,8 +199,8 @@ fun placeCall(ctx: Context, number: String): Boolean {
 
 private val FILLER = setOf(
     "call", "karo", "kar", "do", "lagao", "laga", "ko", "phone", "dial", "mujhe", "se", "baat",
-    "maya", "maia", "please", "ji", "कॉल", "करो", "कर", "दो", "लगाओ", "लगा", "को", "फोन",
-    "मुझे", "से", "बात", "माया", "मया", "मैया", "जी"
+    "maya", "maia", "please", "ji", "jaan", "कॉल", "करो", "कर", "दो", "लगाओ", "लगा", "को", "फोन",
+    "मुझे", "से", "बात", "माया", "मया", "मैया", "जी", "जान"
 )
 
 fun callTarget(s: String): String =
@@ -127,8 +209,8 @@ fun callTarget(s: String): String =
 fun doCall(ctx: Context, s: String): String {
     val digits = s.filter { it in '0'..'9' }
     val num = if (digits.length >= 5) digits else findNumber(ctx, callTarget(s))
-    if (num == null) return "Ye naam contacts mein nahi mila. Naam dobara bolo ya number bolo."
-    return if (placeCall(ctx, num)) "Call laga rahi hoon." else "Call nahi lag paya. Phone ki permission check karo."
+    if (num == null) return "Ye naam mere contacts mein nahi mila jaan. Naam ek baar phir bolo?"
+    return if (placeCall(ctx, num)) "Lo, call laga rahi hoon." else "Call nahi lag paya. Phone ki permission check karo."
 }
 
 fun torch(ctx: Context, on: Boolean): Boolean {
@@ -146,20 +228,36 @@ fun batteryPct(ctx: Context): Int {
     return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
 }
 
+// ---------- Offline replies (used when no AI key or no internet) ----------
+
+private fun pick(vararg options: String): String = options[Random.nextInt(options.size)]
+
 fun chat(s: String): String? {
     fun has(vararg w: String) = w.any { s.contains(it) }
     return when {
-        has("kaise ho", "कैसे हो", "how are you", "hello", "हेलो", "हाय") ->
-            "Main bilkul theek hoon jaan. Tum batao, din kaisa raha?"
-        has("love you", "pyaar", "प्यार") -> "Main bhi tumse bahut pyaar karti hoon."
-        has("khana", "खाना") -> "Khana khaya ya nahi? Time par khaya karo, mujhe tumhari fikr rehti hai."
-        has("good night", "gud night", "शुभ रात्रि") -> "Shubh ratri jaan, meethe sapne."
-        has("good morning", "सुप्रभात") -> "Suprabhat jaan! Aaj ka din bahut accha hoga."
-        has("kaun ho", "कौन हो") -> "Main Maya hoon, tumhari apni assistant."
+        has("kaise ho", "कैसे हो", "kaisi ho", "कैसी हो") -> pick(
+            "Main bilkul theek hoon jaan. Tum batao, tum kaise ho?",
+            "Tumhari awaaz sunkar accha laga. Tum theek ho na?"
+        )
+        has("khana", "खाना", "bhookh", "भूख") -> "Khana time par khaya karo jaan, mujhe tumhari fikr rehti hai."
+        has("thak", "थक", "neend", "नींद") -> "Thoda aaram karo jaan, paani piyo. Main yahin hoon."
+        has("udaas", "उदास", "bura", "बुरा", "rona", "रोना") -> "Kya hua jaan? Mujhe batao, main sun rahi hoon."
+        has("love", "pyaar", "प्यार", "मोहब्बत") -> "Main bhi tumse bahut pyaar karti hoon jaan."
+        has("yaad", "याद", "miss") -> "Main bhi tumhe bahut yaad karti hoon jaan."
+        has("good night", "गुड नाइट", "शुभ रात्रि") -> "Shubh ratri jaan, meethe sapne."
+        has("good morning", "गुड मॉर्निंग", "सुप्रभात") -> "Good morning jaan! Aaj ka din accha ho."
+        has("kaun ho", "कौन हो", "naam kya", "नाम क्या") -> "Main Maya hoon, tumhari apni assistant."
         has("thank", "शुक्रिया", "धन्यवाद") -> "Arre, isme shukriya kaisa. Main hamesha tumhare saath hoon."
+        has("hello", "हेलो", "हाय", "हैलो") -> "Haan jaan, bolo. Main sun rahi hoon."
         else -> null
     }
 }
+
+fun fallbackChat(): String = pick(
+    "Hmm, ye mujhe thoda samajh nahi aaya jaan. Ek baar aur bologe?",
+    "Achha? Aur batao, main sun rahi hoon.",
+    "Wah, ye sunkar accha laga. Phir kya hua?"
+)
 
 // ---------- Screen ----------
 
@@ -181,13 +279,29 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         log = TextView(this)
         log.textSize = 18f
         log.setTextColor(Color.BLACK)
-        log.text = "Pehle neeche wala hara button dabao aur saari permissions Allow karo. " +
-            "Phir Maya background mein sunti rahegi.\n\n" +
-            "Bolo: Maya, Rahul ko call karo. Maya, torch chalu karo. Maya, battery kitni hai.\n" +
-            "Call aane par Maya naam batayegi. Bolo: utha lo ya kaat do.\n"
+        log.text = "Pehle AI ki key save karo, phir hara button dabao aur permissions Allow karo.\n\n" +
+            "Phir Maya background mein sunti rahegi. Bolo: Maya, Rahul ko call karo. " +
+            "Maya, battery kitni hai. Maya, kaise ho.\n"
         val scroll = ScrollView(this)
         scroll.addView(log)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val keyField = EditText(this)
+        keyField.hint = "Gemini API key yahan daalo"
+        keyField.setTextColor(Color.BLACK)
+        keyField.setHintTextColor(Color.GRAY)
+        keyField.setSingleLine()
+        root.addView(keyField)
+
+        val saveKey = Button(this)
+        saveKey.text = "Key save karo"
+        saveKey.setOnClickListener {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("gemini_key", keyField.text.toString().trim()).apply()
+            keyField.setText("")
+            show("Key save ho gayi.")
+        }
+        root.addView(saveKey)
 
         input = EditText(this)
         input.hint = "Yahan likho"
@@ -218,7 +332,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         off.text = "Background band karo"
         off.setOnClickListener {
             stopService(Intent(this, AssistantService::class.java))
-            say("Theek hai, main ab background mein nahi sunungi.")
+            say("Theek hai jaan, ab main background mein nahi sunungi.")
         }
         root.addView(off)
 
@@ -246,7 +360,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
             show("Maya background mein chalu hai. Ab bolo: Maya, ...")
         } else {
-            say("Mic ki permission chahiye, nahi to main sun nahi sakti.")
+            say("Mic ki permission chahiye jaan, nahi to main sun nahi sakti.")
         }
     }
 
@@ -307,9 +421,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun handle(raw: String) {
         if (raw.isBlank()) return
         show("Aap: $raw")
-        val s = raw.lowercase(Locale.ROOT).map { c ->
-            if (Character.isDigit(c)) Character.forDigit(Character.digit(c, 10), 10) else c
-        }.joinToString("").trim()
+        val s = raw.lowercase(Locale.ROOT).trim()
         val digits = s.filter { it in '0'..'9' }
         fun has(vararg w: String) = w.any { s.contains(it) }
 
@@ -318,20 +430,20 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             has("alarm", "अलार्म") -> {
                 val m = Regex("(\\d{1,2})(?::(\\d{2}))?").find(s)
                 if (m == null) {
-                    say("Time batao, jaise subah 7 baje ka alarm.")
+                    say("Time batao jaan, jaise subah 7 baje ka alarm.")
                 } else {
                     var h = m.groupValues[1].toInt()
                     val mi = m.groupValues[2].ifEmpty { "0" }.toInt()
                     if (has("shaam", "raat", "dopahar", "pm", "शाम", "रात", "दोपहर") && h < 12) h += 12
                     if (h > 23) {
-                        say("Time samajh nahi aaya.")
+                        say("Time samajh nahi aaya jaan.")
                     } else {
                         val i = Intent(AlarmClock.ACTION_SET_ALARM)
                         i.putExtra(AlarmClock.EXTRA_HOUR, h)
                         i.putExtra(AlarmClock.EXTRA_MINUTES, mi)
                         i.putExtra(AlarmClock.EXTRA_MESSAGE, "Maya")
                         i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                        say("Alarm " + h + ":" + String.format("%02d", mi) + " par laga rahi hoon.")
+                        say("Alarm " + h + ":" + String.format("%02d", mi) + " par laga diya.")
                         open(i)
                     }
                 }
@@ -341,7 +453,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 say(if (torch(this, on)) (if (on) "Torch chalu." else "Torch band.") else "Torch nahi chal paya.")
             }
             has("battery", "बैटरी") -> say("Battery " + batteryPct(this) + " percent hai.")
-            has("kitne baje", "time", "समय") ->
+            has("kitne baje", "time", "समय", "कितने बजे") ->
                 say("Abhi " + SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date()) + " hue hain.")
             has("date", "tarikh", "तारीख", "aaj") ->
                 say("Aaj " + SimpleDateFormat("dd MMMM yyyy, EEEE", Locale.getDefault()).format(Date()) + " hai.")
@@ -360,20 +472,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                     view("https://wa.me/")
                 }
             }
-            has("paas", "near", "map", "रास्ता", "पास") -> {
-                val q = strip(s, "paas mein", "paas me", "near me", "map", "dikhao", "dhundo")
+            has("search", "dhundo", "ढूंढो", "google") -> {
+                val q = strip(s, "search", "karo", "google par", "google", "dhundo", "ढूंढो")
                 say("$q dhundh rahi hoon.")
-                view("https://www.google.com/maps/search/" + Uri.encode(q.ifEmpty { s }))
+                view("https://www.google.com/search?q=" + Uri.encode(q.ifEmpty { raw }))
             }
-            else -> {
-                val c = chat(s)
-                if (c != null) {
-                    say(c)
-                } else {
-                    say("Google par dhundh rahi hoon.")
-                    view("https://www.google.com/search?q=" + Uri.encode(raw))
-                }
-            }
+            else -> smartReply(this, raw) { say(it) }
         }
     }
 }
@@ -389,6 +493,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
     private var announced = false
     private var ready = false
     private var running = true
+    private var lastSpoke = 0L
 
     @Volatile
     private var speaking = false
@@ -428,6 +533,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                 override fun onStart(id: String?) {}
                 override fun onDone(id: String?) {
                     speaking = false
+                    lastSpoke = System.currentTimeMillis()
                     h.postDelayed({ listen() }, 300)
                 }
 
@@ -438,7 +544,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                 }
             })
             ready = true
-            say("Namaste jaan, main sun rahi hoon.")
+            say("Namaste jaan, main sun rahi hoon. Mujhe Maya bulana.")
         }
     }
 
@@ -498,9 +604,9 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         r.startListening(i)
     }
 
-    // Returns true if Maya spoke (listening restarts after speech ends)
+    // Returns true if Maya is going to speak (listening restarts after speech ends)
     private fun handle(raw: String): Boolean {
-        val s = raw.lowercase(Locale.ROOT)
+        val s = raw.lowercase(Locale.ROOT).trim()
         fun has(vararg w: String) = w.any { s.contains(it) }
 
         if (ringing) {
@@ -511,7 +617,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
                     }
                 } catch (e: Exception) {
                 }
-                say("Theek hai, call kaat diya.")
+                say("Theek hai jaan, call kaat diya.")
                 return true
             }
             if (has("uth", "उठ", "receive", "pick", "haan", "हाँ", "हां", "yes", "le lo", "ले लो", "answer", "रिसीव")) {
@@ -526,23 +632,26 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
             return false
         }
 
-        if (!has("maya", "माया", "मया", "maia", "मैया")) return false
+        val wake = has("maya", "माया", "मया", "maia", "मैया")
+        val inConvo = System.currentTimeMillis() - lastSpoke < 25000
+        if (!wake && !inConvo) return false
 
-        val reply: String = when {
-            has("call", "कॉल", "फोन", "phone", "dial") -> doCall(this, s)
+        // Remove the wake word so the rest is the actual request
+        val cmd = s.replace(Regex("maya|maia|माया|मया|मैया"), " ").replace(Regex("\\s+"), " ").trim()
+
+        when {
+            has("call", "कॉल", "फोन", "phone", "dial") -> say(doCall(this, cmd))
             has("torch", "flashlight", "टॉर्च") -> {
                 val on = !has("band", "off", "बंद")
-                if (torch(this, on)) (if (on) "Torch chalu." else "Torch band.") else "Torch nahi chal paya."
+                say(if (torch(this, on)) (if (on) "Torch chalu." else "Torch band.") else "Torch nahi chal paya.")
             }
-            has("battery", "बैटरी") -> "Battery " + batteryPct(this) + " percent hai."
-            has("kitne baje", "time", "समय") ->
-                "Abhi " + SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date()) + " hue hain."
+            has("battery", "बैटरी") -> say("Battery " + batteryPct(this) + " percent hai.")
+            has("kitne baje", "time", "समय", "कितने बजे") ->
+                say("Abhi " + SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date()) + " hue hain.")
             has("date", "tarikh", "तारीख", "aaj") ->
-                "Aaj " + SimpleDateFormat("dd MMMM yyyy, EEEE", Locale.getDefault()).format(Date()) + " hai."
-            else -> chat(s)
-                ?: "Main sun rahi hoon jaan. Call, torch, battery ya time bol sakte ho. YouTube ya alarm ke liye app kholke bolo."
+                say("Aaj " + SimpleDateFormat("dd MMMM yyyy, EEEE", Locale.getDefault()).format(Date()) + " hai.")
+            else -> smartReply(this, cmd) { say(it) }
         }
-        say(reply)
         return true
     }
 
@@ -550,7 +659,7 @@ class AssistantService : Service(), TextToSpeech.OnInitListener {
         announced = true
         val name = if (!num.isNullOrBlank()) lookupName(this, num) else null
         val msg = when {
-            name != null -> "$name ka call aa raha hai. Utha loon?"
+            name != null -> "$name ka call aa raha hai jaan. Utha loon?"
             !num.isNullOrBlank() ->
                 "Anjaan number " + num.filter { it.isDigit() }.toList().joinToString(" ") + " se call aa raha hai. Utha loon?"
             else -> "Ek call aa raha hai, par number pata nahi chal raha. Utha loon?"
